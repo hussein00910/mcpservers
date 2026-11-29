@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP Servers</title>
+<style>
+  :root { --bg:#fafafa; --fg:#111827; --muted:#6b7280; --line:#e5e7eb; --card:#fff; --accent:#111827; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0b0f17; --fg:#f3f4f6; --muted:#9ca3af; --line:#243040; --card:#111827; --accent:#f3f4f6; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Arabic",sans-serif; }
+  header { position:sticky; top:0; z-index:5; background:var(--bg); border-bottom:1px solid var(--line); padding:12px 14px; }
+  .top { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  h1 { font-size:18px; margin:0; }
+  .sub { color:var(--muted); font-size:13px; margin:2px 0 0; }
+  button, select, input[type=search] { font:inherit; color:inherit; }
+  .lang { border:1px solid var(--line); background:var(--card); border-radius:999px; padding:6px 14px; cursor:pointer; }
+  .search { width:100%; margin-top:10px; padding:11px 14px; border:1px solid var(--line); border-radius:12px; background:var(--card); }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; align-items:center; }
+  select { padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--card); max-width:100%; }
+  label.chk { display:flex; gap:6px; align-items:center; font-size:14px; }
+  nav { display:flex; gap:8px; overflow-x:auto; padding:10px 14px 2px; }
+  nav a { white-space:nowrap; text-decoration:none; color:var(--fg); border:1px solid var(--line); background:var(--card); border-radius:999px; padding:6px 14px; font-size:14px; }
+  main { padding:10px 14px 90px; }
+  .count { color:var(--muted); font-size:13px; margin:8px 0; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:10px; }
+  a.card { display:block; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; text-decoration:none; color:inherit; }
+  .card .name { font-weight:600; }
+  .card .meta { display:flex; gap:8px; align-items:center; margin:2px 0 6px; font-size:12px; color:var(--muted); }
+  .badge { border:1px solid var(--line); border-radius:999px; padding:0 8px; font-size:11px; }
+  .card .desc { font-size:13.5px; color:var(--muted); display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; word-break:break-word; }
+  .more { display:block; margin:16px auto; padding:10px 22px; border:1px solid var(--line); background:var(--card); border-radius:999px; cursor:pointer; }
+  .empty { text-align:center; color:var(--muted); padding:40px 10px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top">
+    <div>
+      <h1 id="title"></h1>
+      <p class="sub" id="subtitle"></p>
+    </div>
+    <button class="lang" id="langBtn" type="button"></button>
+  </div>
+  <input class="search" id="q" type="search" autocomplete="off" enterkeyhint="search">
+  <div class="row">
+    <select id="cat"></select>
+    <label class="chk"><input type="checkbox" id="off"><span id="offLbl"></span></label>
+  </div>
+</header>
+<nav id="nav"></nav>
+<main>
+  <div class="count" id="count"></div>
+  <div class="grid" id="list"></div>
+  <button class="more" id="more" type="button" hidden></button>
+  <div class="empty" id="empty" hidden></div>
+</main>
+
+<script>
+(function () {
+  var S = {
+    en: {
+      title: "MCP Servers", subtitle: "Offline copy of mcpservers.org",
+      search: "Search servers (name, category, description)…",
+      allCats: "All categories", official: "Official only",
+      results: function (n, t) { return n.toLocaleString("en") + " of " + t.toLocaleString("en") + " servers"; },
+      more: "Show more", none: "No matching servers.", lang: "العربية",
+      loadErr: "The offline data was not found in this build.",
+      nav: [["Site home", "/"], ["Remote servers", "/remote-mcp-servers"], ["Topics", "/topics"], ["Agent skills", "/agent-skills"], ["WebMCP", "/webmcp"], ["Clients", "/clients"], ["What is MCP?", "/learn/what-is-an-mcp-server"]]
+    },
+    ar: {
+      title: "خوادم MCP", subtitle: "نسخة دون اتصال من mcpservers.org",
+      search: "ابحث في الخوادم (الاسم، التصنيف، الوصف)…",
+      allCats: "كل التصنيفات", official: "الرسمية فقط",
+      results: function (n, t) { return n.toLocaleString("ar") + " من " + t.toLocaleString("ar") + " خادم"; },
+      more: "عرض المزيد", none: "لا توجد خوادم مطابقة.", lang: "English",
+      loadErr: "لم يتم العثور على البيانات المحلية في هذه النسخة.",
+      nav: [["الموقع الرئيسي", "/"], ["الخوادم البعيدة", "/remote-mcp-servers"], ["المواضيع", "/topics"], ["مهارات الوكلاء", "/agent-skills"], ["WebMCP", "/webmcp"], ["العملاء", "/clients"], ["ما هو MCP؟", "/learn/what-is-an-mcp-server"]]
+    }
+  };
+  var SITE = "https://mcpservers.org";
+  var PAGE = 40;
+  var lang = (navigator.language || "en").toLowerCase().indexOf("ar") === 0 ? "ar" : "en";
+  try { var saved = localStorage.getItem("lang"); if (saved === "ar" || saved === "en") lang = saved; } catch (e) {}
+
+  var $ = function (id) { return document.getElementById(id); };
+  var data = [], shown = 0, filtered = [];
+
+  function applyLang() {
+    var t = S[lang];
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+    $("title").textContent = t.title;
+    $("subtitle").textContent = t.subtitle;
+    $("q").placeholder = t.search;
+    $("offLbl").textContent = t.official;
+    $("langBtn").textContent = t.lang;
+    $("more").textContent = t.more;
+    $("empty").textContent = t.none;
+    var nav = $("nav"); nav.textContent = "";
+    t.nav.forEach(function (n) {
+      var a = document.createElement("a"); a.href = SITE + n[1]; a.textContent = n[0]; nav.appendChild(a);
+    });
+    var sel = $("cat"), cur = sel.value;
+    if (sel.options.length) sel.options[0].textContent = t.allCats;
+    sel.value = cur;
+    render(true);
+  }
+
+  function buildCategories() {
+    var set = {};
+    data.forEach(function (e) { if (e.c) set[e.c] = 1; });
+    var sel = $("cat"); sel.textContent = "";
+    var all = document.createElement("option"); all.value = ""; all.textContent = S[lang].allCats; sel.appendChild(all);
+    Object.keys(set).sort().forEach(function (c) {
+      var o = document.createElement("option"); o.value = c; o.textContent = c; sel.appendChild(o);
+    });
+  }
+
+  function norm(s) { return (s || "").toLowerCase(); }
+
+  function filter() {
+    var q = norm($("q").value).trim(), cat = $("cat").value, off = $("off").checked;
+    var terms = q ? q.split(/\s+/) : [];
+    filtered = data.filter(function (e) {
+      if (off && !e.o) return false;
+      if (cat && e.c !== cat) return false;
+      if (!terms.length) return true;
+      var hay = norm(e.n + " " + e.c + " " + e.d + " " + e.p);
+      for (var i = 0; i < terms.length; i++) if (hay.indexOf(terms[i]) < 0) return false;
+      return true;
+    });
+  }
+
+  function card(e) {
+    var a = document.createElement("a"); a.className = "card"; a.href = SITE + e.p;
+    var n = document.createElement("div"); n.className = "name"; n.textContent = e.n || e.p;
+    var m = document.createElement("div"); m.className = "meta";
+    var c = document.createElement("span"); c.textContent = e.c || ""; m.appendChild(c);
+    if (e.o) { var b = document.createElement("span"); b.className = "badge"; b.textContent = lang === "ar" ? "رسمي" : "official"; m.appendChild(b); }
+    var d = document.createElement("div"); d.className = "desc"; d.textContent = e.d || "";
+    a.appendChild(n); a.appendChild(m); a.appendChild(d);
+    return a;
+  }
+
+  function render(reset) {
+    if (reset) { filter(); shown = 0; $("list").textContent = ""; }
+    var end = Math.min(filtered.length, shown + PAGE), frag = document.createDocumentFragment();
+    for (var i = shown; i < end; i++) frag.appendChild(card(filtered[i]));
+    $("list").appendChild(frag);
+    shown = end;
+    $("count").textContent = S[lang].results(filtered.length, data.length);
+    $("more").hidden = shown >= filtered.length;
+    $("empty").hidden = filtered.length > 0;
+  }
+
+  var timer;
+  $("q").addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(function () { render(true); }, 150); });
+  $("cat").addEventListener("change", function () { render(true); });
+  $("off").addEventListener("change", function () { render(true); });
+  $("more").addEventListener("click", function () { render(false); });
+  $("langBtn").addEventListener("click", function () {
+    lang = lang === "ar" ? "en" : "ar";
+    try { localStorage.setItem("lang", lang); } catch (e) {}
+    applyLang();
+  });
+
+  applyLang();
+  fetch("https://app.local/index.json").then(function (r) {
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  }).then(function (j) {
+    data = j; buildCategories(); applyLang();
+  }).catch(function () {
+    $("count").textContent = S[lang].loadErr;
+  });
+})();
+</script>
+</body>
+</html>

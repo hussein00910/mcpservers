@@ -1,0 +1,73 @@
+name: Build offline APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "How much of mcpservers.org to bundle"
+        type: choice
+        options: [core, official, all]
+        default: official
+  push:
+    branches: [main]
+    paths: ["crawler/**", "android/**", ".github/workflows/build-apk.yml"]
+
+env:
+  SCOPE: ${{ inputs.scope || 'core' }}
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Crawler unit tests
+        run: cargo test --manifest-path crawler/Cargo.toml
+
+      # The crawl is resumable: files already stored are re-read from the cache, not re-downloaded.
+      - name: Restore crawl cache
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/assets/site
+          key: site-${{ env.SCOPE }}-${{ github.run_id }}
+          restore-keys: |
+            site-${{ env.SCOPE }}-
+            site-all-
+
+      - name: Download the site (polite crawl, robots.txt rules respected)
+        run: |
+          cargo run --release --manifest-path crawler/Cargo.toml -- \
+            --out android/app/src/main/assets/site \
+            --scope "$SCOPE" --concurrency 4 --delay-ms 150
+          du -sh android/app/src/main/assets/site
+          echo "failed fetches: $(wc -l < android/app/src/main/assets/site/failed.txt)"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build APK
+        working-directory: android
+        run: gradle --no-daemon assembleRelease
+
+      - name: Name the APK
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk "out/mcp-servers-offline-${SCOPE}.apk"
+          ls -lh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-servers-offline-${{ env.SCOPE }}
+          path: out/*.apk
+          if-no-files-found: error
