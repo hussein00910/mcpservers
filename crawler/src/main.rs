@@ -531,6 +531,9 @@ async fn main() -> Result<()> {
         let (job, res) = joined?;
         done += 1;
         let res_ok = res.is_ok();
+        // Only page/sitemap failures mean "the site is blocking us". A missing stylesheet or image
+        // is recorded in failed.txt but must not abort a long, paid crawl.
+        let is_page = matches!(job.kind, Kind::Page | Kind::Sitemap);
         match res {
             Ok(f) => {
                 if let Some(e) = f.entry {
@@ -548,14 +551,16 @@ async fn main() -> Result<()> {
                 }
             }
             Err(e) => {
-                consecutive_failures += 1;
+                if is_page {
+                    consecutive_failures += 1;
+                }
                 if failed.len() < 25 {
                     eprintln!("FAIL {} -> {e:#}", job.url);
                 }
                 failed.push(format!("{}\t{e:#}", job.url));
             }
         }
-        if res_ok {
+        if res_ok && is_page {
             consecutive_failures = 0;
         }
         if consecutive_failures >= args.max_consecutive_failures {
