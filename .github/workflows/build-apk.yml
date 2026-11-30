@@ -34,8 +34,9 @@ jobs:
         run: cargo test --manifest-path crawler/Cargo.toml
 
       # The crawl is resumable: files already stored are re-read from the cache, not re-downloaded.
+      # The cache is saved even when the crawl fails (e.g. Firecrawl credits run out), so paid work is not lost.
       - name: Restore crawl cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: android/app/src/main/assets/site
           key: site-${{ env.SCOPE }}-${{ github.run_id }}
@@ -44,6 +45,7 @@ jobs:
             site-all-
 
       - name: Download the site (polite crawl, robots.txt rules respected)
+        id: crawl
         env:
           FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
         run: |
@@ -54,6 +56,13 @@ jobs:
             --scope "$SCOPE" --via "${{ inputs.via || 'firecrawl' }}" --concurrency 4 --delay-ms 150 $LIMIT_ARG
           du -sh android/app/src/main/assets/site
           echo "failed fetches: $(wc -l < android/app/src/main/assets/site/failed.txt)"
+
+      - name: Save crawl cache (also after a failed crawl)
+        if: ${{ !cancelled() && steps.crawl.conclusion != 'skipped' }}
+        uses: actions/cache/save@v4
+        with:
+          path: android/app/src/main/assets/site
+          key: site-${{ env.SCOPE }}-${{ github.run_id }}
 
       - uses: actions/setup-java@v4
         with:
