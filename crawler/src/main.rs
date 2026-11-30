@@ -49,6 +49,9 @@ struct Args {
     /// Stop after this many fetches (for testing).
     #[arg(long)]
     limit: Option<usize>,
+    /// Abort when this many fetches in a row fail (the site is blocking us).
+    #[arg(long, default_value_t = 40)]
+    max_consecutive_failures: usize,
     /// Send requests to this origin instead of https://mcpservers.org (local testing only).
     #[arg(long)]
     origin: Option<Url>,
@@ -174,6 +177,14 @@ async fn get(ctx: &Ctx, url: &Url) -> Result<(Vec<u8>, String)> {
                     bail!("HTTP {st}");
                 }
                 last = format!("HTTP {st}");
+                if let Some(secs) = r
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    tokio::time::sleep(Duration::from_secs(secs.min(60))).await;
+                }
             }
             Err(e) => last = e.to_string(),
         }
@@ -368,6 +379,7 @@ async fn main() -> Result<()> {
     let mut set: JoinSet<(Job, Result<Fetched>)> = JoinSet::new();
     let (mut started, mut done, mut cached_hits) = (0usize, 0usize, 0usize);
     let mut failed: Vec<String> = Vec::new();
+    let (mut consecutive_failures, mut aborted) = (0usize, false);
 
     loop {
         while set.len() < args.concurrency.max(1) {
@@ -386,6 +398,7 @@ async fn main() -> Result<()> {
         let Some(joined) = set.join_next().await else { break };
         let (job, res) = joined?;
         done += 1;
+        let res_ok = res.is_ok();
         match res {
             Ok(f) => {
                 if let Some(e) = f.entry {
@@ -402,7 +415,23 @@ async fn main() -> Result<()> {
                     enqueue(&mut frontier, &mut seen, j);
                 }
             }
-            Err(e) => failed.push(format!("{}\t{e:#}", job.url)),
+            Err(e) => {
+                consecutive_failures += 1;
+                if failed.len() < 25 {
+                    eprintln!("FAIL {} -> {e:#}", job.url);
+                }
+                failed.push(format!("{}\t{e:#}", job.url));
+            }
+        }
+        if res_ok {
+            consecutive_failures = 0;
+        }
+        if consecutive_failures >= args.max_consecutive_failures {
+            eprintln!("aborting: {consecutive_failures} consecutive failures (site is blocking or unreachable)");
+            frontier.clear();
+            set.abort_all();
+            aborted = true;
+            break;
         }
         if done % 200 == 0 {
             eprintln!("[{done}] queued={} stored={} failed={} cached={cached_hits}", frontier.len(), manifest.len(), failed.len());
@@ -429,6 +458,17 @@ async fn main() -> Result<()> {
         failed.len(),
         args.scope
     );
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &failed {
+        let r = f.split('\t').nth(1).unwrap_or("?");
+        *reasons.entry(r.chars().take(80).collect()).or_default() += 1;
+    }
+    for (r, n) in &reasons {
+        eprintln!("failure reason x{n}: {r}");
+    }
+    if aborted {
+        bail!("aborted after repeated failures; see the reasons above");
+    }
     if manifest.is_empty() {
         bail!("nothing was stored; check network access");
     }

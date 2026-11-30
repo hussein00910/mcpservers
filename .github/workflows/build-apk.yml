@@ -7,10 +7,11 @@ on:
         description: "How much of mcpservers.org to bundle"
         type: choice
         options: [core, official, all]
-        default: official
-  push:
-    branches: [main]
-    paths: ["crawler/**", "android/**", ".github/workflows/build-apk.yml"]
+        default: core
+      limit:
+        description: "Max fetches (empty = no limit). Use e.g. 60 for a quick diagnostic run"
+        type: string
+        default: ""
 
 env:
   SCOPE: ${{ inputs.scope || 'core' }}
@@ -18,7 +19,7 @@ env:
 jobs:
   apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -39,9 +40,11 @@ jobs:
 
       - name: Download the site (polite crawl, robots.txt rules respected)
         run: |
+          LIMIT_ARG=""
+          if [ -n "${{ inputs.limit }}" ]; then LIMIT_ARG="--limit ${{ inputs.limit }}"; fi
           cargo run --release --manifest-path crawler/Cargo.toml -- \
             --out android/app/src/main/assets/site \
-            --scope "$SCOPE" --concurrency 4 --delay-ms 150
+            --scope "$SCOPE" --concurrency 4 --delay-ms 150 $LIMIT_ARG
           du -sh android/app/src/main/assets/site
           echo "failed fetches: $(wc -l < android/app/src/main/assets/site/failed.txt)"
 
