@@ -168,6 +168,16 @@ pub fn normalize(raw: &str, base: Option<&Url>) -> Option<Url> {
 const LANG_PREFIXES: &[&str] = &["de", "es", "fr", "hi", "id", "ja", "ko", "pt-BR"];
 
 /// Whether a page URL belongs in the offline copy.
+/// "ru", "th", "zh-CN", "pt-BR" ... : the site's translated copies, which we do not mirror.
+fn is_locale_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    match b.len() {
+        2 => b.iter().all(|c| c.is_ascii_lowercase()),
+        5 => b[2] == b'-' && b[..2].iter().all(|c| c.is_ascii_lowercase()) && b[3..].iter().all(|c| c.is_ascii_uppercase()),
+        _ => false,
+    }
+}
+
 pub fn page_allowed(u: &Url) -> bool {
     let p = u.path();
     if p.starts_with("/api/") || p.starts_with("/admin") || p.starts_with("/submit-success") || p.starts_with("/search") {
@@ -177,7 +187,7 @@ pub fn page_allowed(u: &Url) -> bool {
         return false;
     }
     if let Some(first) = p.trim_start_matches('/').split('/').next() {
-        if LANG_PREFIXES.contains(&first) {
+        if LANG_PREFIXES.contains(&first) || is_locale_segment(first) {
             return false;
         }
     }
@@ -366,5 +376,17 @@ mod tests {
         let v = css_urls("@font-face{src:url(./geist.woff2) format('woff2')} .a{background:url(data:image/png;base64,xx)}", &base);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].as_str(), "https://mcpservers.org/assets/geist.woff2");
+    }
+
+    #[test]
+    fn locale_prefixes_are_skipped() {
+        for p in ["/zh-CN/", "/ru/all", "/th/official", "/vi/", "/pt-BR/x"] {
+            let u = Url::parse(&format!("https://mcpservers.org{p}")).unwrap();
+            assert!(!page_allowed(&u), "{p}");
+        }
+        for p in ["/", "/all", "/official", "/servers/foo", "/category/ai"] {
+            let u = Url::parse(&format!("https://mcpservers.org{p}")).unwrap();
+            assert!(page_allowed(&u), "{p}");
+        }
     }
 }

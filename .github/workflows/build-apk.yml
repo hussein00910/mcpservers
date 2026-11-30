@@ -54,6 +54,8 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        with:
+          packages: ""   # the runner already ships the SDK; the default 'tools' package no longer exists
 
       - uses: gradle/actions/setup-gradle@v4
         with:
