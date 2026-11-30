@@ -33,9 +33,21 @@ enum Scope {
     All,
 }
 
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
+enum Via {
+    /// Plain HTTP requests from this machine.
+    Direct,
+    /// Pages (HTML and sitemaps) go through the Firecrawl API; the key is read from FIRECRAWL_API_KEY.
+    /// Stylesheets, images and fonts are still fetched directly.
+    Firecrawl,
+}
+
 #[derive(Parser, Debug)]
 #[command(about = "Build an offline mirror of mcpservers.org")]
 struct Args {
+    /// How pages are fetched. Use `firecrawl` when the site blocks this machine's address (HTTP 403).
+    #[arg(long, value_enum, default_value = "direct")]
+    via: Via,
     #[arg(long, default_value = "site")]
     out: PathBuf,
     #[arg(long, value_enum, default_value = "core")]
@@ -93,6 +105,8 @@ struct Ctx {
     delay: Duration,
     scope: Scope,
     known: HashMap<String, Entry>,
+    /// Set only with `--via firecrawl`. Never printed or logged.
+    firecrawl_key: Option<String>,
 }
 
 #[derive(Default)]
@@ -193,6 +207,112 @@ async fn get(ctx: &Ctx, url: &Url) -> Result<(Vec<u8>, String)> {
     bail!("giving up: {last}")
 }
 
+const FIRECRAWL_SCRAPE: &str = "https://api.firecrawl.dev/v2/scrape";
+
+#[derive(Deserialize)]
+struct FcResponse {
+    success: Option<bool>,
+    error: Option<String>,
+    data: Option<FcData>,
+}
+
+#[derive(Deserialize)]
+struct FcData {
+    #[serde(rename = "rawHtml")]
+    raw_html: Option<String>,
+    metadata: Option<FcMeta>,
+}
+
+#[derive(Deserialize)]
+struct FcMeta {
+    #[serde(rename = "statusCode")]
+    status_code: Option<u16>,
+}
+
+fn firecrawl_body(url: &Url) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "url": url.as_str(),
+        "formats": ["rawHtml"],
+        "onlyMainContent": false,
+        // `basic` keeps the cost predictable (no automatic upgrade to a pricier proxy).
+        "proxy": "basic",
+        // Accept a copy up to 7 days old; the site changes slowly.
+        "maxAge": 604_800_000u64,
+        "timeout": 60_000,
+    }))
+    .expect("static JSON")
+}
+
+/// Extracts the page HTML from a successful Firecrawl response body.
+fn parse_firecrawl(body: &[u8]) -> Result<Vec<u8>> {
+    let r: FcResponse = serde_json::from_slice(body).context("Firecrawl returned a non-JSON body")?;
+    if r.success == Some(false) {
+        bail!("Firecrawl error: {}", r.error.unwrap_or_default());
+    }
+    let data = r.data.context("Firecrawl response has no data")?;
+    if let Some(code) = data.metadata.and_then(|m| m.status_code) {
+        if code >= 400 {
+            bail!("HTTP {code} (page status reported by Firecrawl)");
+        }
+    }
+    match data.raw_html {
+        Some(h) if !h.is_empty() => Ok(h.into_bytes()),
+        _ => bail!("Firecrawl returned no rawHtml"),
+    }
+}
+
+async fn get_firecrawl(ctx: &Ctx, key: &str, url: &Url) -> Result<(Vec<u8>, String)> {
+    let body = firecrawl_body(url);
+    let mut last = String::new();
+    for attempt in 0..4u32 {
+        tokio::time::sleep(ctx.delay).await;
+        let sent = ctx
+            .client
+            .post(FIRECRAWL_SCRAPE)
+            .bearer_auth(key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .send()
+            .await;
+        match sent {
+            Ok(r) => {
+                let st = r.status();
+                let retry_after = r
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok());
+                let bytes = r.bytes().await.context("reading Firecrawl response")?;
+                if st.is_success() {
+                    return parse_firecrawl(&bytes).map(|b| (b, "text/html; charset=utf-8".to_string()));
+                }
+                if st.as_u16() == 401 || st.as_u16() == 402 {
+                    // Bad key or out of credits: retrying cannot help.
+                    bail!("Firecrawl HTTP {st} (check FIRECRAWL_API_KEY and credits)");
+                }
+                if st.is_client_error() && st.as_u16() != 429 {
+                    bail!("Firecrawl HTTP {st}");
+                }
+                last = format!("Firecrawl HTTP {st}");
+                if let Some(secs) = retry_after {
+                    tokio::time::sleep(Duration::from_secs(secs.min(60))).await;
+                }
+            }
+            Err(e) => last = e.without_url().to_string(),
+        }
+        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+    }
+    bail!("giving up: {last}")
+}
+
+/// Pages and sitemaps use Firecrawl when it is enabled; everything else is fetched directly.
+async fn fetch(ctx: &Ctx, url: &Url, page: bool) -> Result<(Vec<u8>, String)> {
+    match (&ctx.firecrawl_key, page) {
+        (Some(key), true) => get_firecrawl(ctx, key, url).await,
+        _ => get(ctx, url).await,
+    }
+}
+
 async fn store(ctx: &Ctx, url: &Url, bytes: &[u8], content_type: &str) -> Result<Entry> {
     let h = hex::encode(Sha256::digest(url.as_str().as_bytes()));
     let rel = format!("files/{}/{}.{}", &h[..2], &h[..40], ext_for(url, content_type));
@@ -202,13 +322,13 @@ async fn store(ctx: &Ctx, url: &Url, bytes: &[u8], content_type: &str) -> Result
     Ok(Entry { f: rel, t: content_type.to_string() })
 }
 
-async fn load_or_get(ctx: &Ctx, url: &Url) -> Result<(Vec<u8>, String, bool)> {
+async fn load_or_get(ctx: &Ctx, url: &Url, page: bool) -> Result<(Vec<u8>, String, bool)> {
     if let Some(e) = ctx.known.get(&key(url)) {
         if let Ok(b) = tokio::fs::read(ctx.out.join(&e.f)).await {
             return Ok((b, e.t.clone(), true));
         }
     }
-    let (b, t) = get(ctx, url).await?;
+    let (b, t) = fetch(ctx, url, page).await?;
     Ok((b, t, false))
 }
 
@@ -229,7 +349,7 @@ async fn process(ctx: &Ctx, job: &Job) -> Result<Fetched> {
     let mut out = Fetched::default();
     match job.kind {
         Kind::Sitemap => {
-            let (b, _) = get(ctx, &job.url).await?;
+            let (b, _) = fetch(ctx, &job.url, true).await?;
             let xml = String::from_utf8_lossy(&b);
             let re = regex::Regex::new(r"<loc>\s*([^<\s]+)\s*</loc>")?;
             for c in re.captures_iter(&xml) {
@@ -246,7 +366,7 @@ async fn process(ctx: &Ctx, job: &Job) -> Result<Fetched> {
             }
         }
         Kind::Css => {
-            let (b, t, cached) = load_or_get(ctx, &job.url).await?;
+            let (b, t, cached) = load_or_get(ctx, &job.url, false).await?;
             let css = String::from_utf8_lossy(&b);
             for u in parse::css_urls(&css, &job.url) {
                 out.jobs.push(asset_job(u));
@@ -255,12 +375,12 @@ async fn process(ctx: &Ctx, job: &Job) -> Result<Fetched> {
             out.from_cache = cached;
         }
         Kind::Asset => {
-            let (b, t, cached) = load_or_get(ctx, &job.url).await?;
+            let (b, t, cached) = load_or_get(ctx, &job.url, false).await?;
             out.entry = Some(if cached { ctx.known[&key(&job.url)].clone() } else { store(ctx, &job.url, &b, &t).await? });
             out.from_cache = cached;
         }
         Kind::Page => {
-            let (b, _t, cached) = load_or_get(ctx, &job.url).await?;
+            let (b, _t, cached) = load_or_get(ctx, &job.url, true).await?;
             let html = String::from_utf8_lossy(&b).into_owned();
             let path = job.url.path().to_string();
             let is_detail = path.starts_with("/servers/");
@@ -346,11 +466,23 @@ async fn main() -> Result<()> {
     let mut index: HashMap<String, IndexEntry> = prev_index.into_iter().map(|e| (e.p.clone(), e)).collect();
     let mut manifest: BTreeMap<String, Entry> = BTreeMap::new();
 
+    let firecrawl_key = if args.via == Via::Firecrawl {
+        let k = std::env::var("FIRECRAWL_API_KEY").unwrap_or_default();
+        if k.trim().is_empty() {
+            bail!("--via firecrawl needs the FIRECRAWL_API_KEY environment variable (a GitHub Actions secret)");
+        }
+        Some(k.trim().to_string())
+    } else {
+        None
+    };
+
     let ctx = Arc::new(Ctx {
         client: reqwest::Client::builder()
             .user_agent("mcpservers-offline-mirror/0.1 (personal offline copy; polite crawler)")
-            .timeout(Duration::from_secs(30))
+            // Firecrawl renders the page before answering, so it needs more time than a plain GET.
+            .timeout(Duration::from_secs(if firecrawl_key.is_some() { 90 } else { 30 }))
             .build()?,
+        firecrawl_key,
         out: args.out.clone(),
         origin: args.origin.clone(),
         delay: Duration::from_millis(args.delay_ms),
@@ -473,4 +605,37 @@ async fn main() -> Result<()> {
         bail!("nothing was stored; check network access");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firecrawl_ok_returns_raw_html() {
+        let body = br#"{"success":true,"data":{"rawHtml":"<html>hi</html>","metadata":{"statusCode":200}}}"#;
+        assert_eq!(parse_firecrawl(body).unwrap(), b"<html>hi</html>");
+    }
+
+    #[test]
+    fn firecrawl_reports_blocked_page_status() {
+        let body = br#"{"success":true,"data":{"rawHtml":"<html>denied</html>","metadata":{"statusCode":403}}}"#;
+        let e = parse_firecrawl(body).unwrap_err().to_string();
+        assert!(e.contains("403"), "{e}");
+    }
+
+    #[test]
+    fn firecrawl_error_and_empty_bodies_fail() {
+        assert!(parse_firecrawl(br#"{"success":false,"error":"nope"}"#).is_err());
+        assert!(parse_firecrawl(br#"{"success":true,"data":{"metadata":{"statusCode":200}}}"#).is_err());
+        assert!(parse_firecrawl(b"not json").is_err());
+    }
+
+    #[test]
+    fn firecrawl_request_body_is_basic_proxy_raw_html() {
+        let v: serde_json::Value = serde_json::from_slice(&firecrawl_body(&canon("/official"))).unwrap();
+        assert_eq!(v["url"], "https://mcpservers.org/official");
+        assert_eq!(v["formats"][0], "rawHtml");
+        assert_eq!(v["proxy"], "basic");
+    }
 }

@@ -8,6 +8,11 @@ on:
         type: choice
         options: [core, official, all]
         default: core
+      via:
+        description: "How pages are fetched (direct is blocked by the site from GitHub; firecrawl uses the FIRECRAWL_API_KEY secret)"
+        type: choice
+        options: [firecrawl, direct]
+        default: firecrawl
       limit:
         description: "Max fetches (empty = no limit). Use e.g. 60 for a quick diagnostic run"
         type: string
@@ -39,12 +44,14 @@ jobs:
             site-all-
 
       - name: Download the site (polite crawl, robots.txt rules respected)
+        env:
+          FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
         run: |
           LIMIT_ARG=""
           if [ -n "${{ inputs.limit }}" ]; then LIMIT_ARG="--limit ${{ inputs.limit }}"; fi
           cargo run --release --manifest-path crawler/Cargo.toml -- \
             --out android/app/src/main/assets/site \
-            --scope "$SCOPE" --concurrency 4 --delay-ms 150 $LIMIT_ARG
+            --scope "$SCOPE" --via "${{ inputs.via || 'firecrawl' }}" --concurrency 4 --delay-ms 150 $LIMIT_ARG
           du -sh android/app/src/main/assets/site
           echo "failed fetches: $(wc -l < android/app/src/main/assets/site/failed.txt)"
 
